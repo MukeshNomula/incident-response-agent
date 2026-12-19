@@ -49,6 +49,23 @@ db.exec(`
     created_at TEXT NOT NULL
   );
 
+  CREATE TABLE IF NOT EXISTS hindsight_outbox (
+    id TEXT PRIMARY KEY,
+    incident_id TEXT NOT NULL UNIQUE,
+    payload TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending'
+      CHECK(status IN ('pending', 'synced')),
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (incident_id)
+      REFERENCES incidents(id) ON DELETE CASCADE
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_hindsight_outbox_status
+  ON hindsight_outbox(status, created_at);
+
   CREATE INDEX IF NOT EXISTS idx_incidents_created_at
   ON incidents(created_at);
 
@@ -74,8 +91,12 @@ function createIncident({
       )
       VALUES (?, ?, ?, ?, ?, ?, ?)
     `).run(
-      id, service, severity, description,
-      status, analysis ? JSON.stringify(analysis) : null,
+      id,
+      service,
+      severity,
+      description,
+      status,
+      analysis ? JSON.stringify(analysis) : null,
       createdAt
     );
 
@@ -86,8 +107,13 @@ function createIncident({
       )
       VALUES (?, ?, ?, ?, ?, ?, ?)
     `).run(
-      crypto.randomUUID(), id, null, status,
-      "system", "Incident created and analyzed.", createdAt
+      crypto.randomUUID(),
+      id,
+      null,
+      status,
+      "system",
+      "Incident created and analyzed.",
+      createdAt
     );
   });
 
@@ -143,7 +169,9 @@ function updateIncidentStatus({
   const update = db.transaction(() => {
     const incident = getIncident(incidentId);
 
-    if (!incident) throw new Error("INCIDENT_NOT_FOUND");
+    if (!incident) {
+      throw new Error("INCIDENT_NOT_FOUND");
+    }
 
     const allowed = allowedTransitions[incident.status] || [];
 
@@ -171,8 +199,13 @@ function updateIncidentStatus({
       )
       VALUES (?, ?, ?, ?, ?, ?, ?)
     `).run(
-      crypto.randomUUID(), incidentId, incident.status,
-      newStatus, actor || "system", note || null, now
+      crypto.randomUUID(),
+      incidentId,
+      incident.status,
+      newStatus,
+      actor || "system",
+      note || null,
+      now
     );
 
     return getIncident(incidentId);

@@ -3,7 +3,20 @@ import { useEffect, useState, useCallback } from "react";
 import "./App.css";
 
 const API = "http://127.0.0.1:3003";
+
 const TOKEN_KEY = "incidentai_session_token";
+
+// Attach the current login token to every protected API request.
+async function apiFetch(url, options = {}) {
+  const headers = new Headers(options.headers || {});
+  const currentToken = sessionStorage.getItem(TOKEN_KEY);
+
+  if (currentToken && !headers.has("Authorization")) {
+    headers.set("Authorization", `Bearer ${currentToken}`);
+  }
+
+  return fetch(url, { ...options, headers });
+}
 
 const NEXT_STATUS = {
   Analyzed: "Investigating",
@@ -71,7 +84,7 @@ function App() {
 
   const loadHistory = useCallback(async () => {
     try {
-      const response = await fetch(`${API}/api/incidents`);
+      const response = await apiFetch(`${API}/api/incidents`);
       if (!response.ok) throw new Error("Could not load incident history");
 
       const data = await response.json();
@@ -91,7 +104,7 @@ function App() {
 
   const loadStats = useCallback(async () => {
     try {
-      const response = await fetch(`${API}/api/incidents/stats`);
+      const response = await apiFetch(`${API}/api/incidents/stats`);
       if (!response.ok) throw new Error("Could not load statistics");
 
       const data = await response.json();
@@ -137,7 +150,7 @@ function App() {
     }
 
     try {
-      const response = await fetch(`${API}/api/incidents/${id}/history`);
+      const response = await apiFetch(`${API}/api/incidents/${id}/history`);
       if (!response.ok) throw new Error("Could not load incident timeline");
 
       const data = await response.json();
@@ -284,7 +297,7 @@ function App() {
     setActionMessage("");
 
     try {
-      const response = await fetch(`${API}/api/analyze`, {
+      const response = await apiFetch(`${API}/api/analyze`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -337,7 +350,7 @@ function App() {
     setActionMessage("");
 
     try {
-      const response = await fetch(
+      const response = await apiFetch(
         `${API}/api/incidents/${selectedIncident.id}/status`,
         {
           method: "PATCH",

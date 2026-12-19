@@ -7,8 +7,10 @@ const express = require("express");
 const cors = require("cors");
 const jwt = require("jsonwebtoken");
 const bcrypt = require("bcryptjs");
+const crypto = require("crypto");
 
 const {
+  db,
   createIncident,
   getIncident,
   getAllIncidents,
@@ -21,8 +23,15 @@ const {
 } = require("../database/db");
 
 const app = express();
-const PORT = Number(process.env.PORT) || 3001;
-const AI_SERVICE_URL = "http://127.0.0.1:8001";
+
+const PORT = Number(process.env.PORT) || 3003;
+const AI_SERVICE_URL =
+  process.env.AI_SERVICE_URL || "http://127.0.0.1:8765";
+
+const HINDSIGHT_SECRET = process.env.HINDSIGHT_SYNC_SECRET;
+const SYNC_INTERVAL = 5000;
+
+let workerRunning = false;
 
 if (
   !process.env.JWT_SECRET ||
@@ -34,7 +43,7 @@ if (
 app.use(cors());
 app.use(express.json({ limit: "1mb" }));
 
-// AUTHENTICATION MIDDLEWARE
+// AUTHENTICATION
 
 function authenticateToken(req, res, next) {
   const authHeader = req.headers.authorization;
@@ -61,7 +70,7 @@ function authenticateToken(req, res, next) {
 
     req.user = user;
     next();
-  } catch (error) {
+  } catch {
     return res.status(401).json({
       error: "Invalid or expired authentication token."
     });
@@ -72,7 +81,7 @@ function requireRole(...roles) {
   return (req, res, next) => {
     if (!req.user || !roles.includes(req.user.role)) {
       return res.status(403).json({
-        error: "You do not have permission to perform this action."
+        error: "Permission denied."
       });
     }
 
@@ -90,25 +99,31 @@ const authorizedUsers = [
 app.get("/", (req, res) => {
   res.json({
     message: "Incident Response Gateway is running!",
-    database: "connected"
+    database: "connected",
+    aiService: AI_SERVICE_URL
   });
 });
 
 app.get("/api/health", async (req, res) => {
   try {
-    const response = await fetch(`${AI_SERVICE_URL}/health`);
+    const response = await fetch(`${AI_SERVICE_URL}/health`, {
+      signal: AbortSignal.timeout(5000)
+    });
+
     const data = await response.json();
 
     res.status(response.ok ? 200 : 503).json({
       gateway: "healthy",
       database: "connected",
-      aiService: data
+      aiService: data,
+      hindsightWorker: "enabled"
     });
   } catch (error) {
     res.status(503).json({
       gateway: "healthy",
       database: "connected",
-      aiService: "unavailable"
+      aiService: "unavailable",
+      error: error.message
     });
   }
 });
@@ -138,12 +153,12 @@ app.post("/api/auth/login", async (req, res) => {
       });
     }
 
-    const passwordMatches = await bcrypt.compare(
+    const matches = await bcrypt.compare(
       password,
       user.password_hash
     );
 
-    if (!passwordMatches) {
+    if (!matches) {
       return res.status(401).json({
         error: "Invalid email or password."
       });
@@ -178,12 +193,10 @@ app.post("/api/auth/login", async (req, res) => {
 });
 
 app.get("/api/auth/me", authenticateToken, (req, res) => {
-  res.json({
-    user: req.user
-  });
+  res.json({ user: req.user });
 });
 
-// ADMIN-ONLY ENGINEER REGISTRATION
+// ENGINEER REGISTRATION
 
 app.post(
   "/api/auth/register",
@@ -202,13 +215,13 @@ app.post(
       password.length > 128
     ) {
       return res.status(400).json({
-        error: "Name, valid email and password of 12-128 characters are required."
+        error: "Valid name, email and password are required."
       });
     }
 
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) {
       return res.status(400).json({
-        error: "A valid email address is required."
+        error: "Invalid email address."
       });
     }
 
@@ -222,7 +235,7 @@ app.post(
         role: "Engineer"
       });
 
-      return res.status(201).json({
+      res.status(201).json({
         success: true,
         message: "Engineer account created.",
         user
@@ -230,20 +243,18 @@ app.post(
     } catch (error) {
       if (error.code === "SQLITE_CONSTRAINT_UNIQUE") {
         return res.status(409).json({
-          error: "An account with this email already exists."
+          error: "Email already registered."
         });
       }
 
-      console.error("Registration error:", error.message);
-
-      return res.status(500).json({
+      res.status(500).json({
         error: "Unable to create engineer account."
       });
     }
   }
 );
 
-// INCIDENT ANALYSIS
+// AI INCIDENT ANALYSIS
 
 app.post(
   "/api/analyze",
@@ -252,9 +263,12 @@ app.post(
     const { incident, service, severity } = req.body || {};
 
     if (
-      typeof incident !== "string" || !incident.trim() ||
-      typeof service !== "string" || !service.trim() ||
-      typeof severity !== "string" || !severity.trim()
+      typeof incident !== "string" ||
+      !incident.trim() ||
+      typeof service !== "string" ||
+      !service.trim() ||
+      typeof severity !== "string" ||
+      !severity.trim()
     ) {
       return res.status(400).json({
         error: "Incident, service and severity are required."
@@ -271,7 +285,8 @@ app.post(
           incident: incident.trim(),
           service: service.trim(),
           severity: severity.trim()
-        })
+        }),
+        signal: AbortSignal.timeout(60000)
       });
 
       const data = await response.json();
@@ -293,46 +308,42 @@ app.post(
       console.error("Analysis error:", error.message);
 
       return res.status(503).json({
-        error: "AI service unavailable or response could not be processed."
+        error: "AI service unavailable."
       });
     }
   }
 );
 
-// PROTECTED INCIDENT READ ROUTES
+// INCIDENT LIST
 
-app.get(
-  "/api/incidents",
-  ...authorizedUsers,
-  (req, res) => {
-    try {
-      const incidents = getAllIncidents();
+app.get("/api/incidents", ...authorizedUsers, (req, res) => {
+  try {
+    const incidents = getAllIncidents();
 
-      res.json({
-        total: incidents.length,
-        incidents
-      });
-    } catch (error) {
-      res.status(500).json({
-        error: "Unable to retrieve incident history."
-      });
-    }
+    res.json({
+      total: incidents.length,
+      incidents
+    });
+  } catch (error) {
+    res.status(500).json({
+      error: "Unable to retrieve incidents."
+    });
   }
-);
+});
 
-app.get(
-  "/api/incidents/stats",
-  ...authorizedUsers,
-  (req, res) => {
-    try {
-      res.json(getStatistics());
-    } catch (error) {
-      res.status(500).json({
-        error: "Unable to retrieve statistics."
-      });
-    }
+// STATISTICS
+
+app.get("/api/incidents/stats", ...authorizedUsers, (req, res) => {
+  try {
+    res.json(getStatistics());
+  } catch (error) {
+    res.status(500).json({
+      error: "Unable to retrieve statistics."
+    });
   }
-);
+});
+
+// INCIDENT HISTORY
 
 app.get(
   "/api/incidents/:id/history",
@@ -353,13 +364,13 @@ app.get(
       });
     } catch (error) {
       res.status(500).json({
-        error: "Unable to retrieve incident status history."
+        error: "Unable to retrieve incident history."
       });
     }
   }
 );
 
-// INCIDENT STATUS UPDATE
+// INCIDENT STATUS + OUTBOX
 
 app.patch(
   "/api/incidents/:id/status",
@@ -386,7 +397,7 @@ app.patch(
       (typeof note !== "string" || !note.trim())
     ) {
       return res.status(400).json({
-        error: "Note must be a non-empty string."
+        error: "Invalid note."
       });
     }
 
@@ -395,22 +406,88 @@ app.patch(
       req.user.role !== "Engineer"
     ) {
       return res.status(403).json({
-        error: "Only an authenticated Engineer can verify an incident."
+        error: "Only an Engineer can verify an incident."
+      });
+    }
+
+    if (
+      status === "Engineer verified" &&
+      (typeof note !== "string" || !note.trim())
+    ) {
+      return res.status(400).json({
+        error: "Engineer verification note is required."
       });
     }
 
     try {
-      const updated = updateIncidentStatus({
-        incidentId: req.params.id,
-        newStatus: status,
-        actor: req.user.name,
-        note: typeof note === "string" ? note.trim() : null
-      });
+      const result = db.transaction(() => {
+        const updated = updateIncidentStatus({
+          incidentId: req.params.id,
+          newStatus: status,
+          actor: req.user.name,
+          note: typeof note === "string" ? note.trim() : null
+        });
+
+        let hindsightSync = null;
+
+        if (status === "Engineer verified") {
+          const now = new Date().toISOString();
+
+          const payload = {
+            incidentId: updated.id,
+            service: updated.service,
+            severity: updated.severity,
+            description: updated.description,
+            analysis: updated.analysis,
+            verified: true,
+            verifiedBy: req.user.name,
+            verificationNote: note.trim(),
+            verifiedAt: now
+          };
+
+          const outboxId = crypto.randomUUID();
+
+          db.prepare(`
+            INSERT OR IGNORE INTO hindsight_outbox (
+              id,
+              incident_id,
+              payload,
+              status,
+              attempts,
+              created_at,
+              updated_at
+            )
+            VALUES (?, ?, ?, 'pending', 0, ?, ?)
+          `).run(
+            outboxId,
+            updated.id,
+            JSON.stringify(payload),
+            now,
+            now
+          );
+
+          const queued = db.prepare(`
+            SELECT id, status
+            FROM hindsight_outbox
+            WHERE incident_id = ?
+          `).get(updated.id);
+
+          hindsightSync = queued || {
+            status: "not_queued"
+          };
+        }
+
+        return {
+          incident: updated,
+          hindsightSync
+        };
+      })();
 
       res.json({
         success: true,
         message: "Incident status updated.",
-        incident: updated
+        incident: result.incident,
+        hindsight_sync: result.hindsightSync
       });
     } catch (error) {
       if (error.message === "INCIDENT_NOT_FOUND") {
@@ -421,13 +498,13 @@ app.patch(
 
       if (error.message === "INVALID_STATUS_TRANSITION") {
         return res.status(409).json({
-          error: "This status transition is not allowed."
+          error: "Invalid status transition."
         });
       }
 
       if (error.message === "ENGINEER_VERIFICATION_REQUIRED") {
         return res.status(400).json({
-          error: "Engineer verification note is required."
+          error: "Engineer verification note required."
         });
       }
 
@@ -440,7 +517,7 @@ app.patch(
   }
 );
 
-// INDIVIDUAL INCIDENT
+// SINGLE INCIDENT
 
 app.get(
   "/api/incidents/:id",
@@ -464,11 +541,242 @@ app.get(
   }
 );
 
+// HINDSIGHT RECOVERY
+// Queue previously verified incidents missing from the outbox.
+
+function recoverVerifiedIncidents() {
+  const verified = db.prepare(`
+    SELECT i.*
+    FROM incidents i
+    WHERE i.status = 'Engineer verified'
+    AND NOT EXISTS (
+      SELECT 1
+      FROM hindsight_outbox o
+      WHERE o.incident_id = i.id
+    )
+  `).all();
+
+  const insert = db.prepare(`
+    INSERT OR IGNORE INTO hindsight_outbox (
+      id,
+      incident_id,
+      payload,
+      status,
+      attempts,
+      created_at,
+      updated_at
+    )
+    VALUES (?, ?, ?, 'pending', 0, ?, ?)
+  `);
+
+  const transaction = db.transaction(() => {
+    for (const incident of verified) {
+      const now = new Date().toISOString();
+
+      let analysis = incident.analysis;
+
+      if (typeof analysis === "string") {
+        try {
+          analysis = JSON.parse(analysis);
+        } catch {
+          // Preserve the original analysis if it is not JSON.
+        }
+      }
+
+      const payload = {
+        incidentId: incident.id,
+        service: incident.service,
+        severity: incident.severity,
+        description: incident.description,
+        analysis,
+        verified: true,
+        verifiedBy: "Previously verified Engineer",
+        verificationNote: "Recovered previously verified development incident.",
+        verifiedAt: now
+      };
+
+      insert.run(
+        crypto.randomUUID(),
+        incident.id,
+        JSON.stringify(payload),
+        now,
+        now
+      );
+    }
+  });
+
+  transaction();
+
+  console.log(`Recovered ${verified.length} verified incident(s).`);
+}
+
+// HINDSIGHT WORKER
+
+async function processHindsightOutbox() {
+  if (!HINDSIGHT_SECRET) {
+    console.error("HINDSIGHT_SYNC_SECRET is missing.");
+    return;
+  }
+
+  if (workerRunning) return;
+
+  workerRunning = true;
+
+  try {
+    const pending = db.prepare(`
+      SELECT id, incident_id, payload
+      FROM hindsight_outbox
+      WHERE status = 'pending'
+      ORDER BY created_at ASC
+      LIMIT 5
+    `).all();
+
+    for (const item of pending) {
+      try {
+        const payload = JSON.parse(item.payload);
+
+        // Stable ID is reused for retry attempts.
+        payload.operationId = item.id;
+
+        const headers = {
+          "Content-Type": "application/json",
+          "X-Internal-API-Key": HINDSIGHT_SECRET
+        };
+
+        const response = await fetch(
+          `${AI_SERVICE_URL}/resolve`,
+          {
+            method: "POST",
+            headers,
+            body: JSON.stringify(payload),
+            signal: AbortSignal.timeout(15000)
+          }
+        );
+
+        if (!response.ok) {
+          throw new Error(
+            `Resolve request failed: HTTP ${response.status}`
+          );
+        }
+
+        let result = await response.json();
+
+        const operationId =
+          result.operation_id ||
+          result.operationId ||
+          item.id;
+
+        let completed =
+          String(result.status || "").toLowerCase() === "completed";
+
+        // Check actual async operation completion.
+        for (
+          let attempt = 0;
+          attempt < 12 && !completed;
+          attempt++
+        ) {
+          await new Promise(resolve =>
+            setTimeout(resolve, 2000)
+          );
+
+          const statusResponse = await fetch(
+            `${AI_SERVICE_URL}/resolve/status/${encodeURIComponent(operationId)}`,
+            {
+              headers,
+              signal: AbortSignal.timeout(10000)
+            }
+          );
+
+          if (!statusResponse.ok) {
+            throw new Error(
+              `Status request failed: HTTP ${statusResponse.status}`
+            );
+          }
+
+          result = await statusResponse.json();
+
+          const operationStatus =
+            String(result.status || "").toLowerCase();
+
+          if (operationStatus === "completed") {
+            completed = true;
+            break;
+          }
+
+          if (
+            operationStatus === "failed" ||
+            operationStatus === "cancelled"
+          ) {
+            throw new Error(
+              result.error_message || operationStatus
+            );
+          }
+        }
+
+        if (!completed) {
+          throw new Error(
+            "Operation not completed yet; retry scheduled."
+          );
+        }
+
+        db.prepare(`
+          UPDATE hindsight_outbox
+          SET status = 'synced',
+              attempts = attempts + 1,
+              last_error = NULL,
+              updated_at = ?
+          WHERE id = ?
+        `).run(
+          new Date().toISOString(),
+          item.id
+        );
+
+        console.log(
+          `Hindsight sync completed: ${item.incident_id}`
+        );
+
+      } catch (error) {
+        db.prepare(`
+          UPDATE hindsight_outbox
+          SET attempts = attempts + 1,
+              last_error = ?,
+              updated_at = ?
+          WHERE id = ?
+        `).run(
+          String(error.message).slice(0, 1000),
+          new Date().toISOString(),
+          item.id
+        );
+
+        console.error(
+          `Hindsight sync pending: ${item.incident_id}`,
+          error.message
+        );
+      }
+    }
+  } catch (error) {
+    console.error("Hindsight worker error:", error.message);
+  } finally {
+    workerRunning = false;
+  }
+}
+
 // START SERVER
+
+try {
+  recoverVerifiedIncidents();
+} catch (error) {
+  console.error("Hindsight recovery error:", error.message);
+}
+
+setInterval(() => {
+  processHindsightOutbox();
+}, SYNC_INTERVAL);
 
 app.listen(PORT, () => {
   console.log(`Gateway running at http://localhost:${PORT}`);
   console.log("SQLite database connected.");
   console.log("Authentication routes enabled.");
-  console.log("All incident endpoints are protected.");
+  console.log("Incident endpoints protected.");
+  console.log("Hindsight recovery and worker enabled.");
 });

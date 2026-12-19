@@ -2,15 +2,17 @@
 import os
 import json
 import re
+import secrets
+from pathlib import Path
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Header
 from pydantic import BaseModel, Field
 from groq import Groq, APIError
 from hindsight_client import Hindsight
 
-# Load AI service environment variables
-load_dotenv()
+# Load environment variables from this file's directory
+load_dotenv(Path(__file__).with_name(".env"))
 
 # Configuration
 GROQ_API_KEY = os.getenv("GROQ_API_KEY")
@@ -20,15 +22,19 @@ HINDSIGHT_URL = os.getenv(
     "HINDSIGHT_BASE_URL",
     "http://127.0.0.1:8888"
 )
+
 HINDSIGHT_BANK_ID = os.getenv(
     "HINDSIGHT_BANK_ID",
     "incident-response-agent"
 )
 
+# Shared secret used only for gateway-to-AI-service communication
+HINDSIGHT_SYNC_SECRET = os.getenv("HINDSIGHT_SYNC_SECRET")
+
 app = FastAPI(
     title="AI Incident Response Agent",
-    description="AI-powered incident investigation with persistent Hindsight memory",
-    version="2.0.0"
+    description="AI-powered incident investigation with authenticated Hindsight memory",
+    version="2.1.0"
 )
 
 # Initialize clients
@@ -41,30 +47,55 @@ hindsight_client = Hindsight(
 
 
 # -------------------------
-# Request models
+# REQUEST MODELS
 # -------------------------
 
 class IncidentRequest(BaseModel):
-    incident: str = Field(min_length=1)
-    service: str = Field(min_length=1)
-    severity: str = Field(min_length=1)
+    incident: str = Field(min_length=1, max_length=10000)
+    service: str = Field(min_length=1, max_length=200)
+    severity: str = Field(min_length=1, max_length=50)
 
 
-class ResolutionRequest(BaseModel):
-    incident: str = Field(min_length=1)
-    service: str = Field(min_length=1)
-    severity: str = Field(min_length=1)
-    resolution: str = Field(min_length=1)
+class VerifiedResolutionRequest(BaseModel):
+    incidentId: str = Field(min_length=1, max_length=100)
+    service: str = Field(min_length=1, max_length=200)
+    severity: str = Field(min_length=1, max_length=50)
+    description: str = Field(min_length=1, max_length=10000)
+    analysis: dict | None = None
     verified: bool
+    verifiedBy: str = Field(min_length=1, max_length=200)
+    verificationNote: str = Field(min_length=1, max_length=5000)
+    verifiedAt: str = Field(min_length=1, max_length=100)
 
 
 # -------------------------
-# Security helper
+# SECURITY HELPERS
 # -------------------------
+
+def verify_gateway_secret(provided_secret: str | None):
+    """Allow only requests authenticated with the gateway secret."""
+
+    if not HINDSIGHT_SYNC_SECRET:
+        raise HTTPException(
+            status_code=503,
+            detail="Gateway authentication is not configured."
+        )
+
+    if (
+        not provided_secret
+        or not secrets.compare_digest(
+            provided_secret,
+            HINDSIGHT_SYNC_SECRET
+        )
+    ):
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid internal service authentication."
+        )
 
 
 def redact_sensitive_information(text: str) -> str:
-    """Redact common secrets before sending incident text to memory."""
+    """Redact common secrets before sending text to memory."""
 
     patterns = [
         r"(?i)(api[_-]?key\s*[:=]\s*)\S+",
@@ -90,8 +121,9 @@ def redact_sensitive_information(text: str) -> str:
 
     return cleaned
 
+
 # -------------------------
-# Hindsight memory helpers
+# HINDSIGHT MEMORY HELPERS
 # -------------------------
 
 def recall_memories(query: str):
@@ -110,24 +142,40 @@ def recall_memories(query: str):
     return memories
 
 
-def store_verified_resolution(data: ResolutionRequest):
-    """Store an engineer-verified postmortem."""
+def store_verified_resolution(data: VerifiedResolutionRequest):
+    """Store a gateway-authenticated Engineer verification record."""
+
+    safe_description = redact_sensitive_information(
+        data.description
+    )
+
+    safe_note = redact_sensitive_information(
+        data.verificationNote
+    )
 
     content = f"""
 VERIFIED INCIDENT POSTMORTEM
 
+Incident ID: {data.incidentId}
 Service: {data.service}
 Severity: {data.severity}
 
 Original incident:
-{redact_sensitive_information(data.incident)}
+{safe_description}
 
-Engineer-verified resolution:
-{redact_sensitive_information(data.resolution)}
+AI analysis (supporting context only):
+{json.dumps(data.analysis, ensure_ascii=False) if data.analysis else "Not available"}
 
-Verification status: VERIFIED BY ENGINEER
+Engineer-verified resolution note:
+{safe_note}
 
-This record represents a confirmed resolution, not an AI-generated hypothesis.
+Verified by: {data.verifiedBy}
+Verified at: {data.verifiedAt}
+
+Verification status: VERIFIED BY AUTHENTICATED ENGINEER
+
+This record was submitted through the authenticated incident response gateway.
+AI-generated hypotheses are not confirmed facts.
 """
 
     return hindsight_client.retain(
@@ -137,14 +185,14 @@ This record represents a confirmed resolution, not an AI-generated hypothesis.
 
 
 # -------------------------
-# Health endpoints
+# HEALTH ENDPOINTS
 # -------------------------
 
 @app.get("/")
 def home():
     return {
         "message": "AI Incident Response Agent is running!",
-        "version": "2.0.0"
+        "version": "2.1.0"
     }
 
 
@@ -155,12 +203,13 @@ def health():
         "service": "ai-service",
         "groq_configured": bool(GROQ_API_KEY),
         "hindsight_configured": True,
-        "hindsight_bank": HINDSIGHT_BANK_ID
+        "hindsight_bank": HINDSIGHT_BANK_ID,
+        "gateway_auth_configured": bool(HINDSIGHT_SYNC_SECRET)
     }
 
 
 # -------------------------
-# Incident analysis
+# INCIDENT ANALYSIS
 # -------------------------
 
 @app.post("/analyze")
@@ -247,7 +296,8 @@ CURRENT INCIDENT
 
 Service: {data.service}
 Severity: {data.severity}
-Incident details: {data.incident}
+Incident details:
+{redact_sensitive_information(data.incident)}
 
 RETRIEVED HINDSIGHT MEMORIES
 
@@ -300,16 +350,30 @@ Return only a valid JSON object.
 
 
 # -------------------------
-# Verified resolution endpoint
+# AUTHENTICATED VERIFIED RESOLUTION
 # -------------------------
 
 @app.post("/resolve")
-def resolve_incident(data: ResolutionRequest):
+def resolve_incident(
+    data: VerifiedResolutionRequest,
+    x_internal_api_key: str | None = Header(
+        default=None,
+        alias="X-Internal-API-Key"
+    )
+):
+    # Authenticate the gateway before accepting resolution data.
+    verify_gateway_secret(x_internal_api_key)
 
     if not data.verified:
         raise HTTPException(
             status_code=400,
-            detail="Engineer verification is required before storing a successful resolution."
+            detail="Engineer verification is required."
+        )
+
+    if not data.verificationNote.strip():
+        raise HTTPException(
+            status_code=400,
+            detail="Engineer verification note is required."
         )
 
     try:
@@ -318,6 +382,7 @@ def resolve_incident(data: ResolutionRequest):
         return {
             "status": "success",
             "message": "Verified incident postmortem stored.",
+            "incidentId": data.incidentId,
             "memory_status": "stored",
             "memory_bank": HINDSIGHT_BANK_ID
         }
