@@ -180,3 +180,4 @@ ai-service/hindsight.env
 .venv/
 __pycache__/
 *.pyc
+**/.venv.zip

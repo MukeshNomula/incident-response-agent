@@ -1,7 +1,7 @@
 
 from hindsight_client import Hindsight
 
-BANK_ID = "incident-response-agent"
+BANK_ID = "incident-response-agent-tests"
 
 client = Hindsight(
     base_url="http://127.0.0.1:8888",
