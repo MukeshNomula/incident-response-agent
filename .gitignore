@@ -165,3 +165,18 @@ venv/
 **/.env
 **/.env.*
 ai-service/hindsight.env
+# SQLite database files
+*.db
+*.db-shm
+*.db-wal
+*.db-journal
+
+# Environment secrets
+.env
+.env.*
+!.env.example
+
+# Python virtual environment
+.venv/
+__pycache__/
+*.pyc
